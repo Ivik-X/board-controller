@@ -135,11 +135,35 @@ class SmartChessBoard:
                     result.append(0)
             return result
 
+    def set_debounce_frames(self, frames):
+        with self._lock:
+            self.DEBOUNCE_FRAMES = int(max(3, min(60, frames)))
+            self._pending_count = min(self._pending_count, self.DEBOUNCE_FRAMES)
+        self._log("SYS", f"DEBOUNCE_FRAMES={self.DEBOUNCE_FRAMES}")
+
     def wait_for_change(self, timeout=None):
         try:
             return self.events.get(block=True, timeout=timeout)
         except Exception:
             return None
+
+    def force_read_state(self, timeout=0.7):
+        """
+        Запрашивает у контроллера свежий STATE и возвращает
+        последнее стабильное состояние после короткого ожидания.
+        """
+        if not (self.ser and self.ser.is_open):
+            return None
+        before = self.get_latest_state()
+        self.send_command("FORCE_READ")
+        self.send_command("GET_STATE")
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            now = self.get_latest_state()
+            if now != before:
+                return now
+            time.sleep(0.03)
+        return self.get_latest_state()
 
     # ─── Лог ──────────────────────────────────────────────────────────────────
 

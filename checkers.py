@@ -24,7 +24,10 @@ except ImportError:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def find_unicode_font(size, bold=False):
-    for name in ["segoeui","arial","dejavusans","freesans","liberationsans","ubuntu","notosans"]:
+    for name in [
+        "arial unicode ms", "helveticaneue", "helvetica", "arial",
+        "segoeui", "arial", "dejavusans", "freesans", "liberationsans", "ubuntu", "notosans"
+    ]:
         try:
             f = pygame.font.SysFont(name, size, bold=bold)
             if f.render("Тест", True, (255,255,255)).get_width() > 10:
@@ -34,7 +37,7 @@ def find_unicode_font(size, bold=False):
     return pygame.font.SysFont(None, size, bold=bold)
 
 def find_mono_font(size, bold=False):
-    for name in ["consolas","couriernew","dejavusansmono","liberationmono","ubuntumono","courier"]:
+    for name in ["menlo", "monaco", "consolas", "couriernew", "dejavusansmono", "liberationmono", "ubuntumono", "courier"]:
         try:
             return pygame.font.SysFont(name, size, bold=bold)
         except Exception:
@@ -45,6 +48,7 @@ ICON = {
     "new":   ">> Новая игра",
     "undo":  "<- Отменить",
     "debug": "## Отладка",
+    "reset": "!! Сброс",
     "quit":  "XX Выход",
     "play":  ">",
     "think": "...",
@@ -62,6 +66,7 @@ ICON = {
 WIN_W, WIN_H = 1200, 780
 FPS          = 60
 TITLE        = "Шашки — Умная доска"
+TITLE_BAR_H  = 34
 
 BOARD_X  = 60
 BOARD_Y  = 60
@@ -78,6 +83,9 @@ DBG_W     = 960
 DBG_H     = 760
 DBG_CELL  = 36
 DBG_BOARD = DBG_CELL * 8
+
+# Физическая доска: A1 (левый нижний угол) белая -> тёмные клетки имеют чётную сумму r+c.
+PLAYABLE_CELL_PARITY = 0
 
 C = {
     "bg":           (15,  17,  26),
@@ -111,6 +119,7 @@ C = {
     "btn_quit":     (100,  30,  30),
     "btn_hover":    (60,  170, 120),
     "btn_debug":    (55,   55, 100),
+    "btn_small":    (60,   75, 120),
     "dbg_bg":       (10,  12,  20),
     "dbg_panel":    (18,  22,  38),
     "dbg_border":   (35,  50,  80),
@@ -129,6 +138,8 @@ C = {
 
 LED = {
     "piece":   (0,   50, 200),
+    "w_king":  (255, 170,  20),
+    "b_king":  (220,  40, 220),
     "move":    (0,  180,  50),
     "capture": (200,  30,   0),
     "lifted":  (200, 120,   0),
@@ -143,7 +154,7 @@ LED = {
 # НАСТРОЙКА: если доска физически повёрнута/отражена — меняй эти параметры.
 # mirror_x=True  — зеркалить по горизонтали (столбцы справа налево)
 # mirror_y=False — зеркалить по вертикали   (строки снизу вверх)
-PHYS_MIRROR_X = False   # <-- включено согласно жалобе
+PHYS_MIRROR_X = True
 PHYS_MIRROR_Y = False
 
 def logical_to_phys_idx(row: int, col: int) -> int:
@@ -209,6 +220,16 @@ def board_to_phys_str(board) -> str:
                 result[idx] = '1'
     return ''.join(result)
 
+def is_playable_cell(row: int, col: int) -> bool:
+    return (row + col) % 2 == PLAYABLE_CELL_PARITY
+
+def update_debug_layout(screen_w: int):
+    global DBG_W, DBG_CELL, DBG_BOARD
+    max_dbg_w = max(260, screen_w - WIN_W - 40)
+    DBG_W = min(960, max_dbg_w)
+    DBG_CELL = max(18, min(36, (DBG_W - 20) // 24))
+    DBG_BOARD = DBG_CELL * 8
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  ЛОГИКА ШАШЕК
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -229,7 +250,7 @@ def make_board():
     b = [[EMPTY]*8 for _ in range(8)]
     for r in range(8):
         for c in range(8):
-            if (r + c) % 2 == 1:
+            if is_playable_cell(r, c):
                 if r < 3:   b[r][c] = B_MAN
                 elif r > 4: b[r][c] = W_MAN
     return b
@@ -932,13 +953,19 @@ class GameScreen:
         self._dbg_lifted=[]
         self._dbg_placed=[]
         self._dbg_detail=""
+        self.awaiting_setup = bool(self.phys)
+        self._setup_missing = set()
+        self._setup_extra = set()
+        self._setup_prev_signature = None
+        self._phys_settle_counter = 0
         self._init_fonts(); self._init_ui(); self._build_board_surf()
         self.game_log=ScrollableLog((PANEL_X,PANEL_Y_LOG,PANEL_W,LOG_H),line_h=21,max_lines=300)
         self._log("Игра началась. Ваш ход.",C["accent"])
         self._log("Белые -- вы.  Черные -- ИИ.",C["text_dim"])
         if self.phys:
             threading.Thread(target=self._phys_monitor,daemon=True).start()
-            self._led_all_pieces()
+            self._log("Перед стартом расставьте фигуры на стартовые клетки.", C["warning"])
+            self._led_setup_guidance()
 
     def _init_fonts(self):
         self.fonts={
@@ -957,10 +984,13 @@ class GameScreen:
 
     def _init_ui(self):
         bx=PANEL_X; bw=PANEL_W-10; bh=40
-        self.btn_new  =Button((bx,WIN_H-195,bw,bh),ICON["new"],  C["btn_new"],  C["btn_hover"])
-        self.btn_undo =Button((bx,WIN_H-148,bw,bh),ICON["undo"], C["btn_undo"], (80,110,190))
+        self.btn_new  =Button((bx,WIN_H-242,bw,bh),ICON["new"],  C["btn_new"],  C["btn_hover"])
+        self.btn_undo =Button((bx,WIN_H-195,bw,bh),ICON["undo"], C["btn_undo"], (80,110,190))
+        self.btn_reset=Button((bx,WIN_H-148,bw,bh),ICON["reset"],C["warning"],  (255,190,80))
         self.btn_debug=Button((bx,WIN_H-101,bw,bh),ICON["debug"],C["btn_debug"],(90,90,160))
         self.btn_quit =Button((bx,WIN_H-54, bw,bh),ICON["quit"], C["btn_quit"], (160,50,50))
+        self.btn_db_minus = Button((bx, 302, 44, 28), "-", C["btn_small"], (90, 110, 170))
+        self.btn_db_plus  = Button((bx+PANEL_W-54, 302, 44, 28), "+", C["btn_small"], (90, 110, 170))
 
     def _build_board_surf(self):
         sz=BOARD_PX+BOARD_Y*2
@@ -970,7 +1000,7 @@ class GameScreen:
                          pygame.Rect(BOARD_X-6,BOARD_Y-6,BOARD_PX+12,BOARD_PX+12),border_radius=6)
         for r in range(8):
             for c in range(8):
-                col=C["cell_light"] if (r+c)%2==0 else C["cell_dark"]
+                col=C["cell_dark"] if is_playable_cell(r, c) else C["cell_light"]
                 pygame.draw.rect(self._board_surf,col,(BOARD_X+c*CELL,BOARD_Y+r*CELL,CELL,CELL))
             n=self.fonts["coord"].render(str(8-r),True,C["text_dim"])
             self._board_surf.blit(n,(BOARD_X-20,BOARD_Y+r*CELL+CELL//2-8))
@@ -983,6 +1013,9 @@ class GameScreen:
     def handle_event(self, event):
         if self.btn_new.handle_event(event):   self._new_game(); return False
         if self.btn_undo.handle_event(event):  self._undo();     return False
+        if self.btn_reset.handle_event(event): self._reset_sync(); return False
+        if self.btn_db_minus.handle_event(event): self._change_debounce(-1); return False
+        if self.btn_db_plus.handle_event(event): self._change_debounce(1); return False
         if self.btn_debug.handle_event(event): return True
         if self.btn_quit.handle_event(event):
             pygame.event.post(pygame.event.Event(pygame.QUIT)); return False
@@ -993,7 +1026,7 @@ class GameScreen:
 
     def update(self):
         mp=pygame.mouse.get_pos()
-        for b in (self.btn_new,self.btn_undo,self.btn_debug,self.btn_quit): b.update(mp)
+        for b in (self.btn_new,self.btn_undo,self.btn_reset,self.btn_debug,self.btn_quit,self.btn_db_minus,self.btn_db_plus): b.update(mp)
         self.hint_alpha+=4*self.hint_dir
         if self.hint_alpha>=180: self.hint_dir=-1
         elif self.hint_alpha<=60: self.hint_dir=1
@@ -1025,7 +1058,7 @@ class GameScreen:
         err=self.error_flash_t>0
         for r in range(8):
             for c in range(8):
-                if (r+c)%2==0: continue
+                if not is_playable_cell(r, c): continue
                 x=BOARD_X+c*CELL; y=BOARD_Y+r*CELL
                 if err:
                     a=80+int(60*math.sin(time.time()*10))
@@ -1113,8 +1146,17 @@ class GameScreen:
         self._draw_status(px,200)
         self.surf.blit(self.fonts["label"].render("ИСТОРИЯ ХОДОВ",True,C["text_dim"]),(px,PANEL_Y_LOG-18))
         self.game_log.draw(self.surf,self.fonts["log"],C["panel"])
-        for b in (self.btn_new,self.btn_undo,self.btn_debug,self.btn_quit):
+        for b in (self.btn_new,self.btn_undo,self.btn_reset,self.btn_debug,self.btn_quit):
             b.draw(self.surf,self.fonts["btn"])
+        self._draw_debounce_controls(px)
+
+    def _draw_debounce_controls(self, px):
+        val = self.phys.DEBOUNCE_FRAMES if self.phys else 0
+        self.surf.blit(self.fonts["label"].render("DEBOUNCE (N КАДРОВ)", True, C["text_dim"]), (px, 280))
+        self.btn_db_minus.draw(self.surf, self.fonts["btn"])
+        self.btn_db_plus.draw(self.surf, self.fonts["btn"])
+        txt = self.fonts["status"].render(str(val), True, C["accent"] if self.phys else C["text_dim"])
+        self.surf.blit(txt, txt.get_rect(center=(px + (PANEL_W-10)//2, 316)))
 
     def _draw_score(self,px,py,wc,bc):
         bw=(PANEL_W-10)//2-4
@@ -1178,7 +1220,7 @@ class GameScreen:
         if self.current_player!=PLAYER: return
         c=(pos[0]-BOARD_X)//CELL; r=(pos[1]-BOARD_Y)//CELL
         if not(0<=r<8 and 0<=c<8): return
-        if (r+c)%2==0: return
+        if not is_playable_cell(r, c): return
         self._handle_click(r,c)
 
     def _handle_click(self,row,col):
@@ -1306,7 +1348,7 @@ class GameScreen:
         self.ai_move=None; self.current_player=PLAYER
         if not self._check_gameover():
             self._log("Ваш ход.",C["text_dim"])
-            if self.phys: self._led_all_pieces()
+            if self.phys: self._sync_led_state()
 
     # ── Конец игры ────────────────────────────────────────────────────────────
 
@@ -1338,8 +1380,13 @@ class GameScreen:
         self.move_anim=None; self.particles=[]; self.error_flash_t=0
         self.error_msg=""; self.history=[]; self.lift_piece=None; self._ai_remaining=None
         self._dbg_lifted=[]; self._dbg_placed=[]; self._dbg_detail=""
+        self.awaiting_setup = bool(self.phys)
+        self._setup_missing = set()
+        self._setup_extra = set()
+        self._setup_prev_signature = None
+        self._phys_settle_counter = 0
         self._log("--- Новая игра ---",C["text_dim"])
-        if self.phys: self._led_all_pieces()
+        if self.phys: self._sync_led_state()
 
     def _undo(self):
         if not self.history or self.ai_thinking or self.move_anim: return
@@ -1349,7 +1396,7 @@ class GameScreen:
         self.board=snap; self.current_player=pl
         self._deselect(); self.chain_active=False; self.chain_piece=None; self.chain_visited=set()
         self._log("<- Ход отменён",C["text_dim"])
-        if self.phys: self._led_all_pieces()
+        if self.phys: self._sync_led_state()
 
     def _set_error(self,msg,frames=120):
         self.error_msg=msg; self.error_flash_t=frames
@@ -1358,7 +1405,7 @@ class GameScreen:
             self.phys.set_all(*LED["error"])
             def rst():
                 time.sleep(1.5)
-                if self.phys: self._led_all_pieces()
+                if self.phys: self._sync_led_state()
             threading.Thread(target=rst,daemon=True).start()
 
     def _log(self,text,color):
@@ -1367,6 +1414,60 @@ class GameScreen:
     def _spawn(self,x,y,color):
         for _ in range(18): self.particles.append(Particle(x,y,color))
 
+    def _change_debounce(self, delta):
+        if not self.phys:
+            self._log("Дебаунс доступен только с физической доской.", C["text_dim"])
+            return
+        new_val = max(3, min(60, self.phys.DEBOUNCE_FRAMES + delta))
+        self.phys.set_debounce_frames(new_val)
+        self._log(f"DEBOUNCE_FRAMES = {new_val}", C["warning"])
+
+    def _sync_led_state(self):
+        if not self.phys:
+            return
+        if self.awaiting_setup:
+            self._led_setup_guidance()
+            return
+        if self.awaiting_phys and self.ai_move:
+            fr, fc, seq = self.ai_move
+            tr, tc = seq[-1][0], seq[-1][1]
+            self._led_ai_move(fr, fc, tr, tc)
+        elif self.chain_active and self.chain_piece:
+            self._led_cap_hints(self.chain_piece[0], self.chain_piece[1], self.valid_caps)
+        elif self.selected:
+            self._led_move_hints(self.selected[0], self.selected[1])
+        else:
+            self._led_all_pieces()
+
+    def _reset_sync(self):
+        self._deselect()
+        self.lift_piece = None
+        self.error_flash_t = 0
+        self.error_msg = ""
+        self._dbg_detail = "Ручной сброс/ресинхронизация"
+        self._sync_led_state()
+        if not self.phys:
+            self._log("Ресинхронизация выполнена (режим мышью).", C["success"])
+            return
+        state = self.phys.force_read_state(timeout=0.7)
+        if state:
+            self.handle_board_state(state)
+            self._log("Ресинхронизация с доской выполнена.", C["success"])
+        else:
+            self._log("Сброс выполнен, но свежий STATE не получен.", C["warning"])
+
+    def _expected_start_cells(self):
+        return {(r, c) for r in range(8) for c in range(8) if self.board[r][c] != EMPTY}
+
+    def _led_setup_guidance(self):
+        if not self.phys:
+            return
+        self.phys.clear_leds()
+        for r, c in self._setup_missing:
+            self.phys.set_pixel_index(logical_to_phys_idx(r, c), 255, 210, 0)
+        for r, c in self._setup_extra:
+            self.phys.set_pixel_index(logical_to_phys_idx(r, c), *LED["error"])
+
     # ── LED ───────────────────────────────────────────────────────────────────
 
     def _led_all_pieces(self):
@@ -1374,8 +1475,16 @@ class GameScreen:
         self.phys.clear_leds()
         for r in range(8):
             for c in range(8):
-                if self.board[r][c]!=EMPTY:
-                    self.phys.set_pixel_index(logical_to_phys_idx(r,c),*LED["piece"])
+                p = self.board[r][c]
+                if p == EMPTY:
+                    continue
+                if p == W_KING:
+                    col = LED["w_king"]
+                elif p == B_KING:
+                    col = LED["b_king"]
+                else:
+                    col = LED["piece"]
+                self.phys.set_pixel_index(logical_to_phys_idx(r,c), *col)
 
     def _led_cap_hints(self,fr,fc,caps):
         if not self.phys: return
@@ -1411,10 +1520,35 @@ class GameScreen:
         if self.game_over or self.move_anim: return
         # Переводим физическую строку в матрицу физических координат
         phys_matrix = _parse_phys_state(raw_state)
+        if self.awaiting_setup:
+            self._check_start_setup(phys_matrix)
+            return
         if self.awaiting_phys and self.ai_move:
             self._check_phys_ai(phys_matrix); return
         if self.current_player==PLAYER and not self.ai_thinking:
             self._detect_phys(phys_matrix)
+
+    def _check_start_setup(self, phys_matrix):
+        expected = {(r, c) for r, c in self._expected_start_cells() if is_playable_cell(r, c)}
+        actual = {rc for rc in phys_matrix_to_logical_presence(phys_matrix) if is_playable_cell(rc[0], rc[1])}
+        missing = expected - actual
+        extra = actual - expected
+        self._setup_missing = missing
+        self._setup_extra = extra
+
+        sig = (tuple(sorted(missing)), tuple(sorted(extra)))
+        if sig != self._setup_prev_signature:
+            self._setup_prev_signature = sig
+            if not missing and not extra:
+                self.awaiting_setup = False
+                self._log("Расстановка корректна. Игра началась.", C["success"])
+                self._sync_led_state()
+            else:
+                self._led_setup_guidance()
+                self._log(
+                    f"Расстановка: добавить {len(missing)} / убрать {len(extra)}.",
+                    C["warning"],
+                )
 
     def _detect_phys(self, phys_matrix):
         """
@@ -1432,8 +1566,8 @@ class GameScreen:
         actual_logical = phys_matrix_to_logical_presence(phys_matrix)
 
         # Только тёмные клетки (шашки стоят только на тёмных)
-        expected_logical = {(r,c) for r,c in expected_logical if (r+c)%2==1}
-        actual_logical   = {(r,c) for r,c in actual_logical   if (r+c)%2==1}
+        expected_logical = {(r,c) for r,c in expected_logical if is_playable_cell(r, c)}
+        actual_logical   = {(r,c) for r,c in actual_logical   if is_playable_cell(r, c)}
 
         lifted = sorted(expected_logical - actual_logical)   # Были, исчезли
         placed = sorted(actual_logical - expected_logical)   # Не было, появились
@@ -1481,6 +1615,7 @@ class GameScreen:
             tr, tc = placed[0]
             detail_lines.append(f"Ход: {_cn(fr,fc)} -> {_cn(tr,tc)}")
             self._dbg_detail = '\n'.join(detail_lines)
+            self._phys_settle_counter = 0
             self._phys_move(fr, fc, tr, tc)
             return
 
@@ -1500,6 +1635,7 @@ class GameScreen:
                         detail_lines.append(f"Ожидаемая срубленная: {_cn(ccr,ccc)}, фактически убрана: {[_cn(r,c) for r,c in other]}")
                         if other and other[0] == (ccr, ccc):
                             self._dbg_detail = '\n'.join(detail_lines)
+                            self._phys_settle_counter = 0
                             self._phys_cap(fr, fc, tr, tc, ccr, ccc)
                             return
 
@@ -1524,12 +1660,23 @@ class GameScreen:
             if self.error_flash_t > 0:
                 self.error_flash_t = 0; self.error_msg = ""
             if self.lift_piece:
-                self.lift_piece = None; self._led_all_pieces()
+                self.lift_piece = None; self._sync_led_state()
+            self._phys_settle_counter = 0
             self._dbg_detail = "Всё на месте"
             return
 
         # ── Слишком много изменений ───────────────────────────────────────────
         if len(lifted) > 2 or len(placed) > 1:
+            # После рубки физическая матрица иногда приходит промежуточным кадром.
+            # Даем нескольким кадрам стабилизироваться, прежде чем показывать ошибку.
+            self._phys_settle_counter += 1
+            if self._phys_settle_counter < 3:
+                detail_lines.append(
+                    f"Промежуточный кадр ({self._phys_settle_counter}/2), жду стабилизации"
+                )
+                self._dbg_detail = '\n'.join(detail_lines)
+                return
+            self._phys_settle_counter = 0
             detail_lines.append(f"Много изменений: поднято={len(lifted)}, поставлено={len(placed)}")
             self._dbg_detail = '\n'.join(detail_lines)
             self._set_error(
@@ -1561,8 +1708,8 @@ class GameScreen:
         # Ожидаемое физическое состояние после хода ИИ
         expected_logical = {(r,c) for r in range(8) for c in range(8) if after[r][c]!=EMPTY}
         actual_logical   = phys_matrix_to_logical_presence(phys_matrix)
-        expected_logical = {(r,c) for r,c in expected_logical if (r+c)%2==1}
-        actual_logical   = {(r,c) for r,c in actual_logical   if (r+c)%2==1}
+        expected_logical = {(r,c) for r,c in expected_logical if is_playable_cell(r, c)}
+        actual_logical   = {(r,c) for r,c in actual_logical   if is_playable_cell(r, c)}
         diffs = len(expected_logical.symmetric_difference(actual_logical))
 
         if diffs == 0:
@@ -1570,7 +1717,7 @@ class GameScreen:
             tr, tc = seq[-1][0], seq[-1][1]
             self._log(f"Ход ИИ {_cn(fr,fc)}->{_cn(tr,tc)} подтверждён", C["text_dim"])
             self.ai_move = None; self.awaiting_phys = False; self.current_player = PLAYER
-            if not self._check_gameover(): self._led_all_pieces()
+            if not self._check_gameover(): self._sync_led_state()
         elif diffs <= 2:
             pass  # Почти готово, ждём
         else:
@@ -1668,6 +1815,17 @@ class MenuScreen:
         for i,tip in enumerate(["Мышь / физическая доска","Поднять шашку -> подсветка ходов","F1 -> отладка  Ctrl+Z -> отмена"]):
             self.surf.blit(self.fsm.render(tip,True,C["text_dim"]),self.fsm.render(tip,True,C["text_dim"]).get_rect(center=(cx,WIN_H-72+i*18)))
 
+def draw_title_bar(surf, title_font, small_font, connected, debug_active):
+    pygame.draw.rect(surf, (18, 22, 34), (0, 0, surf.get_width(), TITLE_BAR_H))
+    pygame.draw.line(surf, C["panel_border"], (0, TITLE_BAR_H - 1), (surf.get_width(), TITLE_BAR_H - 1), 1)
+    dot = C["success"] if connected else C["text_dim"]
+    pygame.draw.circle(surf, dot, (14, TITLE_BAR_H // 2), 5)
+    mode = "DEBUG ON" if debug_active else "DEBUG OFF"
+    tx = title_font.render(TITLE, True, C["text"])
+    sx = small_font.render(f"{mode}  |  перетаскивайте окно за верхнюю панель", True, C["text_dim"])
+    surf.blit(tx, (28, 6))
+    surf.blit(sx, (tx.get_width() + 42, 10))
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  ГЛАВНЫЙ ЦИКЛ
@@ -1677,6 +1835,7 @@ def main():
     port_arg   = next((a for a in sys.argv[1:] if not a.startswith("--")), None)
     open_debug = "--debug" in sys.argv
     pygame.init()
+    update_debug_layout(pygame.display.Info().current_w)
     pygame.display.set_caption(TITLE)
     icon=pygame.Surface((32,32)); icon.fill((30,30,50))
     pygame.draw.circle(icon,C["w_fill"],(16,16),12); pygame.display.set_icon(icon)
@@ -1703,10 +1862,15 @@ def main():
 
     game=GameScreen(screen,phys,ai_depth=ai_depth)
     debug=DebugWindow(game)
+    title_font = find_unicode_font(17, bold=True)
+    title_small = find_unicode_font(12)
     if open_debug: debug.open()
     pygame.display.set_caption(TITLE+(f" [{port}]" if port else " [мышь]"))
 
     running=True
+    dragging_window = False
+    drag_start_mouse = (0, 0)
+    drag_start_win = (0, 0)
     while running:
         surf=pygame.display.get_surface(); game.surf=surf; ox=WIN_W+4
         for event in pygame.event.get():
@@ -1723,6 +1887,25 @@ def main():
                 if   action=="ai_move":     game.ai_move_ready(event.__dict__["move"])
                 elif action=="player_wins": game._end(PLAYER)
                 elif action=="board_state": game.handle_board_state(event.__dict__["state"])
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if pygame.Rect(0, 0, surf.get_width(), TITLE_BAR_H).collidepoint(event.pos):
+                    if hasattr(pygame.display, "get_window_position") and hasattr(pygame.display, "set_window_position"):
+                        dragging_window = True
+                        drag_start_mouse = event.pos
+                        drag_start_win = pygame.display.get_window_position()
+                        continue
+                result=game.handle_event(event)
+                if result: debug.toggle(); surf=pygame.display.get_surface(); game.surf=surf
+                if debug.active: debug.handle_event(event,ox)
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                dragging_window = False
+                result=game.handle_event(event)
+                if result: debug.toggle(); surf=pygame.display.get_surface(); game.surf=surf
+                if debug.active: debug.handle_event(event,ox)
+            elif event.type == pygame.MOUSEMOTION and dragging_window:
+                mx, my = event.pos
+                dx, dy = mx - drag_start_mouse[0], my - drag_start_mouse[1]
+                pygame.display.set_window_position(drag_start_win[0] + dx, drag_start_win[1] + dy)
             else:
                 result=game.handle_event(event)
                 if result: debug.toggle(); surf=pygame.display.get_surface(); game.surf=surf
@@ -1732,6 +1915,7 @@ def main():
         if debug.active:
             pygame.draw.rect(surf,(8,10,16),(WIN_W,0,6,max(WIN_H,DBG_H)))
             debug.draw(surf,ox)
+        draw_title_bar(surf, title_font, title_small, bool(phys), debug.active)
         pygame.display.flip(); clock.tick(FPS)
 
     if phys: phys.clear_leds(); phys.close()
